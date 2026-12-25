@@ -77,6 +77,7 @@ import {
 } from "../model/index.js";
 import { isHomeBase } from "../model/device-family.js";
 import { DeviceRegistry, type DeviceRecord, type ParamChange } from "./device-registry.js";
+import { PushRepeats } from "./push-repeats.js";
 import type {
   EufyMegaOptions,
   EufyMegaEvent,
@@ -251,6 +252,11 @@ export class EufyMega extends EventEmitter {
   /** Device list/record/capability resolution + the frame→caps cache. */
   private readonly registry: DeviceRegistry;
   private pushClient?: PushClient;
+  /**
+   * Second FCM deliveries of one detection. Only pulse events (no {@link STATE_EVENT_FIELDS} entry) are
+   * held back on a repeat; state-carrying events are already edge-triggered by {@link noteState}.
+   */
+  private readonly pushRepeats = new PushRepeats();
   /** Push-fed passive image store; absent when the caller disables acquisition. */
   private readonly storedImages?: StoredImageCache;
   /** Account whose retained images are currently held. */
@@ -2140,6 +2146,9 @@ export class EufyMega extends EventEmitter {
    * Returns the connected client rather than installing it. Registration can outlive a `disconnect()`,
    * and {@link ensureRealtime} owns the decision of whether a finished bring-up is still the current
    * one — so this never overwrites a channel a later login already brought up.
+   *
+   * Persisting the seen ids after each push reports a failed `save` through `error` rather than throwing:
+   * the push handler runs inside the MCS socket's `data` callback, where a throw is an uncaught exception.
    */
   private async startPush(signal?: AbortSignal): Promise<PushClient> {
     if (!this.mega.auth) throw new Error("login() first");
@@ -2182,16 +2191,22 @@ export class EufyMega extends EventEmitter {
         payload: ev.payload as Record<string, unknown>,
       };
       const caps = this.capsForEvent(ev.deviceSn);
-      const decoded = decodeCapabilityEvent(signal, caps);
+      const all = decodeCapabilityEvent(signal, caps);
+      const repeat = all.some((out) => !STATE_EVENT_FIELDS[out.event]) && this.pushRepeats.repeat(ev);
+      const decoded = repeat ? all.filter((out) => STATE_EVENT_FIELDS[out.event]) : all;
       this.opts.logger?.debug(
-        `[push] in: eventType=${ev.eventType} device=${caps ? "known" : ev.deviceSn ? "unknown" : "none"} events=${decoded.length}`,
+        `[push] in: eventType=${ev.eventType} device=${caps ? "known" : ev.deviceSn ? "unknown" : "none"} events=${decoded.length}${repeat ? " (repeat)" : ""}`,
       );
       for (const out of decoded) {
         this.emitSemantic(out.event, out.payload, { edge: true, refresh: out.refresh });
         const dsn = (out.payload.deviceSn as string | undefined) ?? ev.deviceSn;
         if (dsn) this.prewarmForEvent(out.event, dsn);
       }
-      store.save({ creds: persistedCreds, persistentIds: client.getPersistentIds() });
+      try {
+        store.save({ creds: persistedCreds, persistentIds: client.getPersistentIds() });
+      } catch (e) {
+        this.reportError(e);
+      }
     });
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
